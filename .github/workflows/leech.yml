@@ -134,6 +134,14 @@ jobs:
           TG_BOT_TOKEN_10: ${{ secrets.TG_BOT_TOKEN_10 }}
           TG_BOT_TOKEN_11: ${{ secrets.TG_BOT_TOKEN_11 }}
           TG_BOT_TOKEN_12: ${{ secrets.TG_BOT_TOKEN_12 }}
+          TG_BOT_TOKEN_13: ${{ secrets.TG_BOT_TOKEN_13 }}
+          TG_BOT_TOKEN_14: ${{ secrets.TG_BOT_TOKEN_14 }}
+          TG_BOT_TOKEN_15: ${{ secrets.TG_BOT_TOKEN_15 }}
+          TG_BOT_TOKEN_16: ${{ secrets.TG_BOT_TOKEN_16 }}
+          TG_BOT_TOKEN_17: ${{ secrets.TG_BOT_TOKEN_17 }}
+          TG_BOT_TOKEN_18: ${{ secrets.TG_BOT_TOKEN_18 }}
+          TG_BOT_TOKEN_19: ${{ secrets.TG_BOT_TOKEN_19 }}
+          TG_BOT_TOKEN_20: ${{ secrets.TG_BOT_TOKEN_20 }}
           TG_CHANNEL_ID: ${{ secrets.TG_CHANNEL_ID }}
           WEBHOOK_URL: ${{ inputs.webhook_base != '' && inputs.webhook_base || secrets.VPS_WEBHOOK_URL }}
           VPS_API_KEY: ${{ secrets.VPS_API_KEY }}
