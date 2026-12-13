@@ -190,9 +190,12 @@ async def main() -> int:
     # only use as many bots as there are parts — fewer simultaneous authorizations per job.
     # rotate the starting bot by job content so concurrent jobs spread across the pool.
     use_tokens = tokens
-    if tokens and len(tokens) > len(args.parts):
+    # it nhat 3 bot moi job ke ca khi chi co 1 part — bot chinh dinh flood/loi thi con bot du phong,
+    # truoc day file 1 part chi co dung 1 bot nen chet dung khi bot do bi rate-limit
+    want = max(len(args.parts), min(3, len(tokens)))
+    if tokens and len(tokens) > want:
         offset = hash(args.parts[0]) % len(tokens)
-        use_tokens = [tokens[(offset + i) % len(tokens)] for i in range(len(args.parts))]
+        use_tokens = [tokens[(offset + i) % len(tokens)] for i in range(want)]
     clients = []
     if use_tokens:
         for i, tok in enumerate(use_tokens):
@@ -229,7 +232,21 @@ async def main() -> int:
             await c.start()
             live.append(c)
         except Exception as e:
-            print(f"[upload] a bot failed to authorize: {str(e)[:100]} — skipping it", flush=True)
+            # Telegram rate-limit auth.ImportBotAuthorization theo IP runner — doi dung wait roi retry 1 lan
+            m = re.search(r"FLOOD_WAIT_(\d+)", str(e))
+            retried = False
+            if m:
+                wait_s = min(int(m.group(1)), 90)
+                print(f"[upload] bot auth flood-wait {m.group(1)}s — sleeping {wait_s}s then retry once", flush=True)
+                await asyncio.sleep(wait_s)
+                try:
+                    await c.start()
+                    live.append(c)
+                    retried = True
+                except Exception as e2:
+                    print(f"[upload] bot still failing after retry: {str(e2)[:100]} — skipping it", flush=True)
+            if not retried and not m:
+                print(f"[upload] a bot failed to authorize: {str(e)[:100]} — skipping it", flush=True)
     clients[:] = live
     if not clients:
         print("[upload] FATAL: no bot could authorize", flush=True)
