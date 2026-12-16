@@ -22,7 +22,7 @@ def main():
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json", "X-API-Key": os.environ.get("VPS_API_KEY", "")},
+            headers={"Content-Type": "application/json", "X-API-Key": os.environ.get("VPS_API_KEY", ""), "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) TeleLeech/1.0"},
         )
         urllib.request.urlopen(req, timeout=8)
     except Exception:

@@ -225,6 +225,7 @@ jobs:
               headers={
                   "Content-Type": "application/json",
                   "X-API-Key": os.environ.get("VPS_API_KEY", ""),
+                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) TeleLeech/1.0",
               },
           )
           try:
