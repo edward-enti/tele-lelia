@@ -114,6 +114,7 @@ PYMW
     mkdir -p "$track_dir/segs"
     local pl_url
     pl_url=$(curl "${curl_flags[@]}" -w '%{url_effective}' -o "$track_dir/playlist.m3u8" "$track_url") || return 8
+    printf "%s" "$pl_url" > "$track_dir/pl_url.txt"
     python3 - "$track_dir/playlist.m3u8" "$pl_url" "$track_dir/seglist.txt" <<'PYS' || return 8
 import sys, re
 from urllib.parse import urljoin
@@ -162,7 +163,7 @@ if len(urls) >= 10:
     dead = 0
     for si in sample_idxs:
         r = subprocess.run(
-            ["curl", "-sS", "-L", "-I", "--max-time", "8", "-o", "/dev/null", "-w", "%{http_code}", "-A", ua] + extra + [urls[si]],
+            ["curl", "-sS", "-L", "-r", "0-0", "--max-time", "8", "-o", "/dev/null", "-w", "%{http_code}", "-A", ua] + extra + [urls[si]],
             capture_output=True, text=True,
         )
         if r.stdout.strip() in ("403", "404", "410"):
@@ -199,11 +200,11 @@ if r0.returncode == 0 and os.path.exists(probe_bin):
             sys.exit(1)
 PYP
 
-    python3 - "$track_dir/seglist.txt" "$track_dir/segs" "$BROWSER_UA" "$HEADERS_JSON" "$track_label" "$pl_url" "$MOVY_WARM" <<'PYD' || { echo "[leech] [$track_label] segment download failed"; return 8; }
+    python3 - "$track_dir/seglist.txt" "$track_dir/segs" "$BROWSER_UA" "$HEADERS_JSON" "$track_label" "$pl_url" "$MOVY_WARM" "$track_dir/playlist.m3u8" "$track_dir/pl_url.txt" <<'PYD' || { echo "[leech] [$track_label] segment download failed"; return 8; }
 import sys, os, re, subprocess, json, time, random
 from urllib.parse import urljoin
 
-seglist, segdir, ua, headers_json, label, playlist_url, movy_warm = sys.argv[1:8]
+seglist, segdir, ua, headers_json, label, playlist_url, movy_warm, playlist_file, pl_url_file = sys.argv[1:10]
 entries = []
 for line in open(seglist):
     line = line.rstrip("\n")
@@ -272,6 +273,17 @@ def run_batch(batch, max_par):
         failed.append((idx, url, code))
     return failed, rate_limited, hard_denied
 
+def parse_pl_meta(doc):
+    sm = re.search(r"#EXT-X-MEDIA-SEQUENCE:(\d+)", doc)
+    seq = int(sm.group(1)) if sm else 0
+    mm = re.search(r'#EXT-X-MAP:URI="([^"]+)"', doc)
+    map_uri = mm.group(1) if mm else None
+    media = [ln.strip() for ln in doc.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    return seq, map_uri, media
+
+orig_seq, orig_map_uri, orig_media = parse_pl_meta(open(playlist_file).read()) if os.path.exists(playlist_file) else (0, None, [])
+orig_has_map = orig_map_uri is not None
+
 def refresh_playlist_urls():
     if not playlist_url:
         return {}
@@ -279,22 +291,36 @@ def refresh_playlist_urls():
         subprocess.run(["curl", "-sS", "--max-time", "20", "-A", ua, movy_warm],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(1.5)
+    tmp_pl = playlist_file + ".refresh"
     r = subprocess.run(
-        ["curl", "-sS", "-L", "--fail", "--max-time", "20", "-A", ua] + extra_cli + [playlist_url],
+        ["curl", "-sS", "-L", "--fail", "--max-time", "20", "-w", "%{url_effective}", "-o", tmp_pl, "-A", ua] + extra_cli + [playlist_url],
         capture_output=True, text=True,
     )
-    if r.returncode != 0:
+    if r.returncode != 0 or not os.path.exists(tmp_pl):
         return {}
-    doc = r.stdout
-    segs = []
-    m_map = re.search(r'#EXT-X-MAP:URI="([^"]+)"', doc)
-    if m_map:
-        segs.append(urljoin(playlist_url, m_map.group(1)))
-    for ln in doc.splitlines():
-        ln = ln.strip()
-        if ln and not ln.startswith("#"):
-            segs.append(urljoin(playlist_url, ln))
-    return {f"{i:08d}": u for i, u in enumerate(segs)}
+    eff_url = r.stdout.strip() or playlist_url
+    doc = open(tmp_pl).read()
+    new_seq, new_map_uri, new_media = parse_pl_meta(doc)
+    new_has_map = new_map_uri is not None
+    mapped = {}
+    if orig_has_map and new_has_map:
+        mapped["00000000"] = urljoin(eff_url, new_map_uri)
+    base_idx = 1 if orig_has_map else 0
+    for pos, u in enumerate(new_media):
+        seq_no = new_seq + pos
+        orig_pos = seq_no - orig_seq
+        if 0 <= orig_pos < len(orig_media):
+            mapped[f"{base_idx + orig_pos:08d}"] = urljoin(eff_url, u)
+    if new_seq == orig_seq and new_has_map == orig_has_map and len(new_media) == len(orig_media):
+        os.replace(tmp_pl, playlist_file)
+        with open(pl_url_file, "w") as pf:
+            pf.write(eff_url)
+    else:
+        try:
+            os.remove(tmp_pl)
+        except OSError:
+            pass
+    return mapped
 
 pl_lc = playlist_url.lower()
 is_movy = ("movy" in pl_lc) or bool(movy_warm)
@@ -336,6 +362,8 @@ for offset in range(0, total, batch_size):
     for idx, url, code in last_failed:
         all_failed[idx] = (url, code)
     if len(all_failed) >= 20 and done == 0:
+        for idx, url in entries[offset + batch_size:]:
+            all_failed[idx] = (url, "000")
         break
     if done % 100 == 0 or offset + batch_size >= total:
         print(f"[hls:{label}] {done}/{total} (par={concurrency})", flush=True)
@@ -384,6 +412,7 @@ PYD
     # Decrypt AES-128 HLS segments if playlist uses #EXT-X-KEY:METHOD=AES-128
     if grep -q "METHOD=AES-128" "$track_dir/playlist.m3u8"; then
       echo "[leech] [$track_label] AES-128 HLS detected: decrypting segments"
+      pl_url=$(cat "$track_dir/pl_url.txt" 2>/dev/null || echo "$pl_url")
       python3 - "$track_dir/playlist.m3u8" "$pl_url" "$track_dir/segs" "$BROWSER_UA" "$HEADERS_JSON" <<'PYDEC' || return 8
 import sys, os, re, json, subprocess
 from urllib.parse import urljoin
@@ -431,17 +460,27 @@ for raw in doc.splitlines():
             ivm = re.search(r"IV=0x([0-9a-fA-F]+)", attrs)
             cur_iv_hex = ivm.group(1).zfill(32) if ivm else None
         continue
+    def decrypt_file(src_path, key_uri, iv_hex):
+        tmp_path = src_path + ".dec"
+        r = subprocess.run([
+            "openssl", "enc", "-d", "-aes-128-cbc",
+            "-K", fetch_key_hex(key_uri), "-iv", iv_hex,
+            "-in", src_path, "-out", tmp_path,
+        ], capture_output=True)
+        if r.returncode != 0:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            print(f"[hls] AES-128 decrypt failed for {os.path.basename(src_path)} (rc={r.returncode})", flush=True)
+            sys.exit(1)
+        os.replace(tmp_path, src_path)
+
     if line.startswith("#EXT-X-MAP:") and has_map and not map_decrypted:
         if cur_key_uri:
             init_path = os.path.join(segdir, "seg_00000000")
             if os.path.exists(init_path):
-                tmp_path = init_path + ".dec"
-                subprocess.check_call([
-                    "openssl", "enc", "-d", "-aes-128-cbc",
-                    "-K", fetch_key_hex(cur_key_uri), "-iv", cur_iv_hex or f"{media_seq:032x}",
-                    "-in", init_path, "-out", tmp_path,
-                ])
-                os.replace(tmp_path, init_path)
+                decrypt_file(init_path, cur_key_uri, cur_iv_hex or f"{media_seq:032x}")
                 decrypted += 1
         map_decrypted = True
         continue
@@ -450,13 +489,7 @@ for raw in doc.splitlines():
     if cur_key_uri:
         seg_path = os.path.join(segdir, f"seg_{seg_idx:08d}")
         if os.path.exists(seg_path):
-            tmp_path = seg_path + ".dec"
-            subprocess.check_call([
-                "openssl", "enc", "-d", "-aes-128-cbc",
-                "-K", fetch_key_hex(cur_key_uri), "-iv", cur_iv_hex or f"{seq_num:032x}",
-                "-in", seg_path, "-out", tmp_path,
-            ])
-            os.replace(tmp_path, seg_path)
+            decrypt_file(seg_path, cur_key_uri, cur_iv_hex or f"{seq_num:032x}")
             decrypted += 1
     seg_idx += 1
     seq_num += 1
@@ -499,7 +532,7 @@ PYC
   AUDIO_NAME="Original"
   # if master playlist, pick highest-bandwidth variant + matching EXT-X-MEDIA AUDIO track if present
   if grep -q "EXT-X-STREAM-INF" "$WORK/master.m3u8"; then
-    IFS=$'\t' read -r VIDEO_URL AUDIO_URL AUDIO_LANG AUDIO_NAME < <(python3 - "$WORK/master.m3u8" "$PLAYLIST_URL" <<'PYV'
+    mapfile -t _hls_meta < <(python3 - "$WORK/master.m3u8" "$PLAYLIST_URL" <<'PYV'
 import sys, re
 from urllib.parse import urljoin
 doc = open(sys.argv[1]).read()
@@ -543,9 +576,14 @@ if best_audio_group and audio_tracks:
             alang = (candidates[0].get("LANGUAGE") or "und").replace("\t", "")
             aname = (candidates[0].get("NAME") or "Original").replace("\t", "")
 
-print("\t".join([urljoin(base_url, best_url) if best_url else "", chosen_audio, alang, aname]))
+for val in (urljoin(base_url, best_url) if best_url else "", chosen_audio, alang, aname):
+    print(val)
 PYV
 )
+    VIDEO_URL="${_hls_meta[0]:-}"
+    AUDIO_URL="${_hls_meta[1]:-}"
+    AUDIO_LANG="${_hls_meta[2]:-und}"
+    AUDIO_NAME="${_hls_meta[3]:-Original}"
     echo "[leech] master playlist, variant: $VIDEO_URL"
     if [[ -n "$AUDIO_URL" ]]; then
       echo "[leech] separate audio track detected ($AUDIO_NAME / $AUDIO_LANG): $AUDIO_URL"
