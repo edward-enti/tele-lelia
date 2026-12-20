@@ -70,26 +70,43 @@ jobs:
       - name: Free disk space
         run: |
           echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           # work on the bigger temporary disk when the runner has one (large 4K sources)
+          WORK_BASE="/"
           if [ -d /mnt ] && [ "$(df --output=avail -B1G /mnt | tail -1)" -gt "$(df --output=avail -B1G / | tail -1)" ]; then
             sudo mkdir -p /mnt/work && sudo chown "$USER" /mnt/work
             mkdir -p /mnt/work/leech_work /mnt/work/parts /mnt/work/variants
             ln -sfn /mnt/work/leech_work leech_work; ln -sfn /mnt/work/parts parts; ln -sfn /mnt/work/variants variants
+            WORK_BASE="/mnt/work"
+          fi
+          AVAIL_GB="$(df --output=avail -B1G "$WORK_BASE" | tail -1 | tr -d ' ')"
+          if [ "${AVAIL_GB:-0}" -lt 40 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           fi
           df -h / /mnt 2>/dev/null || df -h /
 
-      - name: Cache pip packages
+      - name: Cache Python venv
+        id: venv-cache
         uses: actions/cache@v4
         with:
-          path: ~/.cache/pip
-          key: pip-${{ runner.os }}-pyrofork-tgcrypto-v1
+          path: /tmp/telehub-venv
+          key: venv-${{ runner.os }}-py3-pyrofork-tgcrypto-v1
 
       - name: Install tools
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg aria2 jq >/dev/null
-          python3 -m pip install --quiet pyrofork tgcrypto
+          missing=()
+          command -v ffmpeg >/dev/null || missing+=(ffmpeg)
+          command -v aria2c >/dev/null || missing+=(aria2)
+          command -v jq >/dev/null || missing+=(jq)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get update -qq
+            sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
+          fi
+          if [ "${{ steps.venv-cache.outputs.cache-hit }}" != "true" ] || ! /tmp/telehub-venv/bin/python3 -c "import pyrogram, tgcrypto" >/dev/null 2>&1; then
+            rm -rf /tmp/telehub-venv
+            python3 -m venv /tmp/telehub-venv
+            /tmp/telehub-venv/bin/pip install --quiet --no-cache-dir pyrofork tgcrypto
+          fi
+          echo "/tmp/telehub-venv/bin" >> "$GITHUB_PATH"
           ffmpeg -version | head -1
 
       - name: Download
