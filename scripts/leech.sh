@@ -77,39 +77,44 @@ if [[ "$IS_HLS" == "1" ]]; then
   echo "[leech] HLS input detected"
   SEGDIR="$WORK/segs"
   mkdir -p "$SEGDIR"
-  curl_flags=(-sS --fail --retry 3 --retry-delay 2 -A "$BROWSER_UA")
+  curl_flags=(-sS -L --fail --retry 3 --retry-delay 2 -A "$BROWSER_UA")
   for ((i=0; i<${#header_args[@]}; i+=2)); do
     curl_flags+=(-H "${header_args[i+1]}")
   done
   # fetch playlist
-  curl "${curl_flags[@]}" -o "$WORK/playlist.m3u8" "$URL"
+  PLAYLIST_URL=$(curl "${curl_flags[@]}" -w '%{url_effective}' -o "$WORK/playlist.m3u8" "$URL")
   # if master playlist, pick highest-bandwidth variant
   if grep -q "EXT-X-STREAM-INF" "$WORK/playlist.m3u8"; then
-    VURL=$(python3 - "$WORK/playlist.m3u8" "$URL" <<'PYV'
+    VURL=$(python3 - "$WORK/playlist.m3u8" "$PLAYLIST_URL" <<'PYV'
 import sys, re
+from urllib.parse import urljoin
 doc = open(sys.argv[1]).read()
-base = sys.argv[2].rsplit("/", 1)[0] + "/"
+base_url = sys.argv[2]
 best, best_bw = None, -1
 lines = [l.strip() for l in doc.splitlines() if l.strip()]
 for i, l in enumerate(lines):
     if l.startswith("#EXT-X-STREAM-INF"):
-        bw = int((re.search(r"BANDWIDTH=(\d+)", l) or re.search(r"BANDWIDTH=(0)", l)).group(1))
-        url = lines[i+1] if i+1 < len(lines) else ""
+        m = re.search(r"BANDWIDTH=(\d+)", l)
+        bw = int(m.group(1)) if m else 0
+        url = ""
+        for nxt in lines[i+1:]:
+            if not nxt.startswith("#"):
+                url = nxt
+                break
         if url and bw > best_bw:
             best, best_bw = url, bw
-if best and not best.startswith("http"):
-    best = base + best
-print(best or "")
+print(urljoin(base_url, best) if best else "")
 PYV
 )
     echo "[leech] master playlist, variant: $VURL"
-    curl "${curl_flags[@]}" -o "$WORK/playlist.m3u8" "$VURL"
+    PLAYLIST_URL=$(curl "${curl_flags[@]}" -w '%{url_effective}' -o "$WORK/playlist.m3u8" "$VURL")
   fi
   # build ordered segment list: EXT-X-MAP init first, then media segs
-  python3 - "$WORK/playlist.m3u8" "$URL" "$WORK/seglist.txt" <<'PYS'
+  python3 - "$WORK/playlist.m3u8" "$PLAYLIST_URL" "$WORK/seglist.txt" <<'PYS'
 import sys, re
+from urllib.parse import urljoin
 doc = open(sys.argv[1]).read()
-base = sys.argv[2].rsplit("/", 1)[0] + "/"
+base_url = sys.argv[2]
 segs = []
 m = re.search(r'#EXT-X-MAP:URI="([^"]+)"', doc)
 if m:
@@ -118,11 +123,9 @@ for line in doc.splitlines():
     line = line.strip()
     if line and not line.startswith("#"):
         segs.append(line)
-def absu(u):
-    return u if u.startswith("http") else base + u
 with open(sys.argv[3], "w") as f:
     for i, u in enumerate(segs):
-        f.write(f"{i:08d}\t{absu(u)}\n")
+        f.write(f"{i:08d}\t{urljoin(base_url, u)}\n")
 PYS
   NSEG=$(wc -l < "$WORK/seglist.txt" | tr -d ' ')
   echo "[leech] downloading $NSEG segments"
