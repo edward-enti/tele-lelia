@@ -99,6 +99,11 @@ if m:
     print(f"{origin}/stream/{m.group(1)}/{m.group(2)}.json")
 PYMW
 )
+    if [[ -z "$HEADERS_JSON" || "$HEADERS_JSON" == "{}" ]]; then
+      HEADERS_JSON='{"Origin":"https://www.movy.sx","Referer":"https://www.movy.sx/"}'
+      curl_flags+=(-H "Origin: https://www.movy.sx" -H "Referer: https://www.movy.sx/")
+      echo "[leech] Movy default headers applied (Origin/Referer: https://www.movy.sx)"
+    fi
     if [[ -n "$MOVY_WARM" ]]; then
       echo "[leech] Warming Movy edge cache on runner colo: $MOVY_WARM"
       curl -sS --max-time 20 -A "$BROWSER_UA" "$MOVY_WARM" >/dev/null || true
