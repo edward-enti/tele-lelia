@@ -131,8 +131,7 @@ PYS
   echo "[leech] downloading $NSEG segments"
   echo "$NSEG" > "$WORK/expected_segs"
   python3 - "$WORK/seglist.txt" "$SEGDIR" "$BROWSER_UA" "$HEADERS_JSON" <<'PYD' || { echo "[leech] segment download failed"; exit 8; }
-import sys, subprocess, json
-from concurrent.futures import ThreadPoolExecutor
+import sys, os, subprocess, json, time, random
 
 seglist, segdir, ua, headers_json = sys.argv[1:5]
 entries = []
@@ -143,64 +142,98 @@ for line in open(seglist):
     idx, url = line.split("\t", 1)
     entries.append((idx, url))
 
-extra = []
+extra_headers = []
 try:
     for k, v in json.loads(headers_json or "{}").items():
         if k.lower() == "user-agent":
             continue
-        extra += ["-H", f"{k}: {v}"]
+        extra_headers.append(f"{k}: {v}".replace("\r", "").replace("\n", ""))
 except Exception:
     pass
 
-import time, random, threading
+def q(val):
+    return "\"" + str(val).replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "").replace("\n", "") + "\""
 
-rate_limit_until = [0.0]
-rl_lock = threading.Lock()
+cfg_path = os.path.join(os.path.dirname(segdir), "curl_batch.cfg")
 
-def note_failure():
-    with rl_lock:
-        rate_limit_until[0] = time.time() + 45
+def run_batch(batch, max_par):
+    with open(cfg_path, "w") as f:
+        for i, (idx, url) in enumerate(batch):
+            if i:
+                f.write("next\n")
+            out = os.path.join(segdir, f"seg_{idx}")
+            f.write(f"url = {q(url)}\n")
+            f.write(f"output = {q(out)}\n")
+            f.write("location\nfail\nsilent\nshow-error\n")
+            f.write("connect-timeout = 15\nmax-time = 120\n")
+            f.write(f"user-agent = {q(ua)}\n")
+            for h in extra_headers:
+                f.write(f"header = {q(h)}\n")
+            f.write('write-out = "' + idx + '\\t%{http_code}\\n"\n')
+    r = subprocess.run(
+        ["curl", "--parallel", "--parallel-max", str(max_par), "-K", cfg_path],
+        capture_output=True, text=True,
+    )
+    codes = {}
+    for line in r.stdout.splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) == 2:
+            codes[parts[0]] = parts[1].strip()
+    failed = []
+    rate_limited = False
+    for idx, url in batch:
+        out = os.path.join(segdir, f"seg_{idx}")
+        code = codes.get(idx, "000")
+        if code in ("200", "206") and os.path.exists(out) and os.path.getsize(out) > 0:
+            continue
+        if os.path.exists(out):
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+        if code in ("403", "429", "502", "503"):
+            rate_limited = True
+        failed.append((idx, url, code))
+    return failed, rate_limited
 
-def wait_gate():
-    while True:
-        with rl_lock:
-            remaining = rate_limit_until[0] - time.time()
-        if remaining <= 0:
-            return
-        time.sleep(min(remaining, 5) + random.random())
-
-def dl(entry):
-    idx, url = entry
-    out = f"{segdir}/seg_{idx}"
-    cmd = ["curl", "-sS", "--fail", "--retry", "2", "--retry-delay", "2", "--retry-all-errors",
-           "-A", ua] + extra + ["-o", out, url]
-    for attempt in range(6):
-        wait_gate()
-        r = subprocess.run(cmd, capture_output=True)
-        if r.returncode == 0:
-            return None
-        err = r.stderr.decode()
-        if " 403" in err or " 502" in err or " 429" in err:
-            note_failure()
-            time.sleep(10 + random.random() * 10)
-        else:
-            time.sleep(2)
-    return f"seg {idx} failed: {r.stderr.decode()[:120]}"
-
-errors = []
+total = len(entries)
 done = 0
-with ThreadPoolExecutor(max_workers=5) as ex:
-    for res in ex.map(dl, entries):
-        done += 1
-        if res:
-            errors.append(res)
-        if done % 100 == 0:
-            print(f"[hls] {done}/{len(entries)}", flush=True)
-if errors:
-    print("\n".join(errors[:5]))
-    print(f"[hls] {len(errors)} segments failed")
-    sys.exit(1)
-print(f"[hls] all {len(entries)} segments downloaded")
+concurrency = 12
+batch_size = 100
+backoffs = [3, 8, 20, 30, 45]
+
+for offset in range(0, total, batch_size):
+    pending = entries[offset:offset + batch_size]
+    last_failed = []
+    for attempt in range(len(backoffs) + 1):
+        failed, rate_limited = run_batch(pending, concurrency)
+        done += len(pending) - len(failed)
+        if not failed:
+            if not rate_limited and concurrency < 12:
+                concurrency = min(12, concurrency + 2)
+            last_failed = []
+            break
+        last_failed = failed
+        if rate_limited:
+            concurrency = max(4, concurrency // 2)
+        if attempt < len(backoffs):
+            wait = backoffs[attempt] + random.random() * 2
+            print(f"[hls] {len(failed)} segs failed (par={concurrency}), retrying in {wait:.1f}s", flush=True)
+            time.sleep(wait)
+            pending = [(idx, url) for idx, url, _ in failed]
+    if last_failed:
+        for idx, _, code in last_failed[:5]:
+            print(f"seg {idx} failed: HTTP {code}")
+        print(f"[hls] {len(last_failed)} segments failed")
+        sys.exit(1)
+    if done % 100 == 0 or done == total:
+        print(f"[hls] {done}/{total} (par={concurrency})", flush=True)
+
+try:
+    os.remove(cfg_path)
+except OSError:
+    pass
+print(f"[hls] all {total} segments downloaded")
 PYD
 
   # concatenate in order
@@ -209,8 +242,11 @@ PYD
   : > "$WORK/combined.bin"
   for f in "$SEGDIR"/seg_*; do cat "$f" >> "$WORK/combined.bin"; done
   if [[ "$INIT" == "fmp4" ]]; then
-    mv "$WORK/combined.bin" "$WORK/video.mp4"
-    echo "[leech] fMP4 HLS: concatenated $(du -h "$WORK/video.mp4" | cut -f1)"
+    echo "[leech] fMP4 HLS: remuxing with faststart for seeking"
+    ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.bin" -map 0 -c copy -movflags +faststart "$WORK/video.mp4" || \
+      mv "$WORK/combined.bin" "$WORK/video.mp4"
+    rm -f "$WORK/combined.bin"
+    echo "[leech] fMP4 HLS: ready $(du -h "$WORK/video.mp4" | cut -f1)"
   else
     mv "$WORK/combined.bin" "$WORK/combined.ts"
     echo "[leech] TS HLS: remuxing locally"
