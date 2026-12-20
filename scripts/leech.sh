@@ -80,6 +80,31 @@ if [[ "$IS_HLS" == "1" ]]; then
     curl_flags+=(-H "${header_args[i+1]}")
   done
 
+  # Warm per-colo Cloudflare Edge cache for Movy (/pl/...) from the runner's own colo
+  MOVY_WARM=""
+  if [[ "$URL" == *"movy"* && "$URL" == *"/pl/"* ]]; then
+    MOVY_WARM=$(python3 - "$URL" <<'PYMW' 2>/dev/null || true
+import sys, base64, re
+u = sys.argv[1]
+origin, rest = u.split("/pl/", 1)
+rest_noq = rest.split("?", 1)[0]
+m = re.search(r"(?:^|/)(movie|series)/([^/?#.]+)", rest_noq)
+if m:
+    print(f"{origin}/stream/{m.group(1)}/{m.group(2)}.json")
+    sys.exit(0)
+b64 = rest_noq + "=" * (-len(rest_noq) % 4)
+dec = base64.urlsafe_b64decode(b64).decode("utf-8", "ignore")
+m = re.search(r"/pl/(movie|series)/([^/?#]+)", dec)
+if m:
+    print(f"{origin}/stream/{m.group(1)}/{m.group(2)}.json")
+PYMW
+)
+    if [[ -n "$MOVY_WARM" ]]; then
+      echo "[leech] Warming Movy edge cache on runner colo: $MOVY_WARM"
+      curl -sS --max-time 20 -A "$BROWSER_UA" "$MOVY_WARM" >/dev/null || true
+    fi
+  fi
+
   download_hls_track() {
     local track_url="$1"
     local track_dir="$2"
@@ -88,8 +113,8 @@ if [[ "$IS_HLS" == "1" ]]; then
     local out_kind_file="$5"
     mkdir -p "$track_dir/segs"
     local pl_url
-    pl_url=$(curl "${curl_flags[@]}" -w '%{url_effective}' -o "$track_dir/playlist.m3u8" "$track_url")
-    python3 - "$track_dir/playlist.m3u8" "$pl_url" "$track_dir/seglist.txt" <<'PYS'
+    pl_url=$(curl "${curl_flags[@]}" -w '%{url_effective}' -o "$track_dir/playlist.m3u8" "$track_url") || return 8
+    python3 - "$track_dir/playlist.m3u8" "$pl_url" "$track_dir/seglist.txt" <<'PYS' || return 8
 import sys, re
 from urllib.parse import urljoin
 doc = open(sys.argv[1]).read()
@@ -118,38 +143,67 @@ PYS
       return 8
     fi
 
-    # Probe first segment early so dead/blocked relays returning 72B WebP/HTML fail fast
-    local first_url
-    first_url=$(head -n1 "$track_dir/seglist.txt" | cut -f2-)
-    if curl "${curl_flags[@]}" -o "$track_dir/probe.bin" "$first_url" 2>/dev/null; then
-      python3 - "$track_dir/probe.bin" "$track_label" <<'PYP' || return 8
-import sys
-data = open(sys.argv[1], "rb").read(4096)
-label = sys.argv[2]
-def is_ts(b):
-    for off in range(min(2048, max(0, len(b) - 376))):
-        if b[off] == 0x47 and b[off + 188] == 0x47 and b[off + 376] == 0x47:
-            return True
-    return False
-def is_mp4(b):
-    return any(box in b[:64] for box in (b"ftyp", b"moof", b"styp", b"sidx", b"moov"))
-def is_adts(b):
-    return len(b) >= 4 and b[0] == 0xFF and (b[1] & 0xF0) == 0xF0
-if not is_ts(data) and not is_mp4(data) and not is_adts(data):
-    head = data[:32]
-    is_img = (head.startswith(b"RIFF") and b"WEBP" in head) or head.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF8"))
-    is_html = head.lstrip().lower().startswith((b"<!doctype", b"<html", b"<?xml", b"{"))
-    if is_img or is_html or len(data) < 256:
-        print(f"[leech] FATAL: [{label}] upstream returned non-media segment ({len(data)}B, head={head[:16]!r}) — source blocked or expired")
+    # Fast 5-point HEAD pre-flight + first-segment content probe (fail in ~3s if upstream is 403/404 or dummy WebP/HTML)
+    python3 - "$track_dir/seglist.txt" "$track_dir/probe.bin" "$BROWSER_UA" "$HEADERS_JSON" "$track_label" <<'PYP' || return 8
+import json, os, subprocess, sys
+
+seglist, probe_bin, ua, headers_json, label = sys.argv[1:6]
+urls = [l.rstrip("\n").split("\t", 1)[1] for l in open(seglist) if l.strip()]
+extra = []
+try:
+    for k, v in json.loads(headers_json or "{}").items():
+        if k.lower() != "user-agent":
+            extra += ["-H", f"{k}: {v}"]
+except Exception:
+    pass
+
+if len(urls) >= 10:
+    sample_idxs = sorted({0, len(urls) // 4, len(urls) // 2, (3 * len(urls)) // 4, len(urls) - 1})
+    dead = 0
+    for si in sample_idxs:
+        r = subprocess.run(
+            ["curl", "-sS", "-L", "-I", "--max-time", "8", "-o", "/dev/null", "-w", "%{http_code}", "-A", ua] + extra + [urls[si]],
+            capture_output=True, text=True,
+        )
+        if r.stdout.strip() in ("403", "404", "410"):
+            dead += 1
+    if dead >= 2:
+        print(f"[leech] FATAL: [{label}] pre-flight probe failed ({dead}/{len(sample_idxs)} sampled segments returned 403/404/410) — aborting fast", flush=True)
         sys.exit(1)
+
+r0 = subprocess.run(
+    ["curl", "-sS", "-L", "--fail", "--max-time", "15", "-A", ua] + extra + ["-o", probe_bin, urls[0]],
+    capture_output=True,
+)
+if r0.returncode == 0 and os.path.exists(probe_bin):
+    data = open(probe_bin, "rb").read(4096)
+    try:
+        os.remove(probe_bin)
+    except OSError:
+        pass
+    def is_ts(b):
+        for off in range(min(2048, max(0, len(b) - 376))):
+            if b[off] == 0x47 and b[off + 188] == 0x47 and b[off + 376] == 0x47:
+                return True
+        return False
+    def is_mp4(b):
+        return any(box in b[:64] for box in (b"ftyp", b"moof", b"styp", b"sidx", b"moov"))
+    def is_adts(b):
+        return len(b) >= 4 and b[0] == 0xFF and (b[1] & 0xF0) == 0xF0
+    if not is_ts(data) and not is_mp4(data) and not is_adts(data):
+        head = data[:32]
+        is_img = (head.startswith(b"RIFF") and b"WEBP" in head) or head.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF8"))
+        is_html = head.lstrip().lower().startswith((b"<!doctype", b"<html", b"<?xml", b"{"))
+        if is_img or is_html or len(data) < 256:
+            print(f"[leech] FATAL: [{label}] upstream returned non-media segment ({len(data)}B, head={head[:16]!r}) — source blocked or expired", flush=True)
+            sys.exit(1)
 PYP
-      rm -f "$track_dir/probe.bin"
-    fi
 
-    python3 - "$track_dir/seglist.txt" "$track_dir/segs" "$BROWSER_UA" "$HEADERS_JSON" "$track_label" <<'PYD' || { echo "[leech] [$track_label] segment download failed"; return 8; }
-import sys, os, subprocess, json, time, random
+    python3 - "$track_dir/seglist.txt" "$track_dir/segs" "$BROWSER_UA" "$HEADERS_JSON" "$track_label" "$pl_url" "$MOVY_WARM" <<'PYD' || { echo "[leech] [$track_label] segment download failed"; return 8; }
+import sys, os, re, subprocess, json, time, random
+from urllib.parse import urljoin
 
-seglist, segdir, ua, headers_json, label = sys.argv[1:6]
+seglist, segdir, ua, headers_json, label, playlist_url, movy_warm = sys.argv[1:8]
 entries = []
 for line in open(seglist):
     line = line.rstrip("\n")
@@ -159,11 +213,14 @@ for line in open(seglist):
     entries.append((idx, url))
 
 extra_headers = []
+extra_cli = []
 try:
     for k, v in json.loads(headers_json or "{}").items():
         if k.lower() == "user-agent":
             continue
-        extra_headers.append(f"{k}: {v}".replace("\r", "").replace("\n", ""))
+        hdr = f"{k}: {v}".replace("\r", "").replace("\n", "")
+        extra_headers.append(hdr)
+        extra_cli += ["-H", hdr]
 except Exception:
     pass
 
@@ -181,7 +238,7 @@ def run_batch(batch, max_par):
             f.write(f"url = {q(url)}\n")
             f.write(f"output = {q(out)}\n")
             f.write("location\nfail\nsilent\nshow-error\n")
-            f.write("connect-timeout = 15\nmax-time = 120\n")
+            f.write("connect-timeout = 12\nmax-time = 60\n")
             f.write(f"user-agent = {q(ua)}\n")
             for h in extra_headers:
                 f.write(f"header = {q(h)}\n")
@@ -197,6 +254,7 @@ def run_batch(batch, max_par):
             results[parts[0]] = (parts[1].strip(), parts[2].strip())
     failed = []
     rate_limited = False
+    hard_denied = 0
     for idx, url in batch:
         out = os.path.join(segdir, f"seg_{idx}")
         code, ec = results.get(idx, ("000", "1"))
@@ -207,56 +265,210 @@ def run_batch(batch, max_par):
                 os.remove(out)
             except OSError:
                 pass
+        if code in ("403", "404", "410"):
+            hard_denied += 1
         if code in ("403", "429", "502", "503"):
             rate_limited = True
         failed.append((idx, url, code))
-    return failed, rate_limited
+    return failed, rate_limited, hard_denied
+
+def refresh_playlist_urls():
+    if not playlist_url:
+        return {}
+    if movy_warm:
+        subprocess.run(["curl", "-sS", "--max-time", "20", "-A", ua, movy_warm],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1.5)
+    r = subprocess.run(
+        ["curl", "-sS", "-L", "--fail", "--max-time", "20", "-A", ua] + extra_cli + [playlist_url],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        return {}
+    doc = r.stdout
+    segs = []
+    m_map = re.search(r'#EXT-X-MAP:URI="([^"]+)"', doc)
+    if m_map:
+        segs.append(urljoin(playlist_url, m_map.group(1)))
+    for ln in doc.splitlines():
+        ln = ln.strip()
+        if ln and not ln.startswith("#"):
+            segs.append(urljoin(playlist_url, ln))
+    return {f"{i:08d}": u for i, u in enumerate(segs)}
+
+pl_lc = playlist_url.lower()
+is_movy = ("movy" in pl_lc) or bool(movy_warm)
+is_strict = ("kkphim" in pl_lc) or ("relay.lfmx.app" in pl_lc)
+max_par_cap = 6 if is_movy else (8 if is_strict else 16)
+concurrency = max_par_cap
+batch_size = 100
+backoffs = [2.5, 6, 15, 30]
 
 total = len(entries)
 done = 0
-concurrency = 12
-batch_size = 100
-backoffs = [3, 8, 20, 30, 45]
+all_failed = {}
 
 for offset in range(0, total, batch_size):
     pending = entries[offset:offset + batch_size]
     last_failed = []
     for attempt in range(len(backoffs) + 1):
-        failed, rate_limited = run_batch(pending, concurrency)
-        done += len(pending) - len(failed)
+        failed, rate_limited, hard_denied = run_batch(pending, concurrency)
+        succeeded = len(pending) - len(failed)
+        done += succeeded
         if not failed:
-            if not rate_limited and concurrency < 12:
-                concurrency = min(12, concurrency + 2)
+            if not rate_limited and concurrency < max_par_cap:
+                concurrency = min(max_par_cap, concurrency + 1)
             last_failed = []
             break
         last_failed = failed
+        # Circuit breaker: if >=10 segs failed with 0 progress and all hard 403/404/410, break to playlist refresh immediately
+        if succeeded == 0 and hard_denied >= 10 and hard_denied == len(failed):
+            print(f"[hls:{label}] circuit breaker: {hard_denied} hard 403/404/410 with 0 progress — stopping retries", flush=True)
+            break
         if rate_limited:
+            max_par_cap = max(4, min(max_par_cap, concurrency))
             concurrency = max(4, concurrency // 2)
         if attempt < len(backoffs):
-            wait = backoffs[attempt] + random.random() * 2
+            wait = backoffs[attempt] + random.random() * 1.5
             print(f"[hls:{label}] {len(failed)} segs failed (par={concurrency}), retrying in {wait:.1f}s", flush=True)
             time.sleep(wait)
             pending = [(idx, url) for idx, url, _ in failed]
-    if last_failed:
-        for idx, _, code in last_failed[:5]:
-            print(f"seg {idx} failed: HTTP {code}")
-        print(f"[hls:{label}] {len(last_failed)} segments failed")
-        sys.exit(1)
-    if done % 100 == 0 or done == total:
+    for idx, url, code in last_failed:
+        all_failed[idx] = (url, code)
+    if len(all_failed) >= 20 and done == 0:
+        break
+    if done % 100 == 0 or offset + batch_size >= total:
         print(f"[hls:{label}] {done}/{total} (par={concurrency})", flush=True)
+
+# Recovery rounds: refresh playlist URLs if signed segment links expired mid-download
+for rnd in range(1, 3):
+    if not all_failed:
+        break
+    print(f"[hls:{label}] recovery round {rnd}/2 for {len(all_failed)} failed segment(s) — refreshing playlist...", flush=True)
+    time.sleep(3 * rnd)
+    fresh = refresh_playlist_urls()
+    todo = [(idx, fresh.get(idx, url)) for idx, (url, _) in sorted(all_failed.items())]
+    before = len(all_failed)
+    failed, _, _ = run_batch(todo, 4)
+    all_failed = {idx: (url, code) for idx, url, code in failed}
+    done += before - len(all_failed)
+    if len(all_failed) == before:
+        print(f"[hls:{label}] aborting early: 0 progress after playlist refresh ({len(all_failed)} failed)", flush=True)
+        break
 
 try:
     os.remove(cfg_path)
 except OSError:
     pass
-print(f"[hls:{label}] all {total} segments downloaded")
+
+if all_failed:
+    max_skip = min(3, max(1, total // 100))
+    if len(all_failed) <= max_skip and total >= 50:
+        print(f"[hls:{label}] WARNING: skipping {len(all_failed)}/{total} permanently failed segment(s): {list(all_failed.keys())}", flush=True)
+        for idx in all_failed:
+            p = os.path.join(segdir, f"seg_{idx}")
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+    else:
+        for idx, (_, code) in list(all_failed.items())[:5]:
+            print(f"seg {idx} failed: HTTP {code}")
+        print(f"[hls:{label}] {len(all_failed)} segments failed — aborting cleanly")
+        sys.exit(1)
+
+print(f"[hls:{label}] downloaded {total - len(all_failed)}/{total} segments")
 PYD
+
+    # Decrypt AES-128 HLS segments if playlist uses #EXT-X-KEY:METHOD=AES-128
+    if grep -q "METHOD=AES-128" "$track_dir/playlist.m3u8"; then
+      echo "[leech] [$track_label] AES-128 HLS detected: decrypting segments"
+      python3 - "$track_dir/playlist.m3u8" "$pl_url" "$track_dir/segs" "$BROWSER_UA" "$HEADERS_JSON" <<'PYDEC' || return 8
+import sys, os, re, json, subprocess
+from urllib.parse import urljoin
+
+pl_path, base_url, segdir, ua, headers_json = sys.argv[1:6]
+doc = open(pl_path).read()
+extra = []
+try:
+    for k, v in json.loads(headers_json or "{}").items():
+        if k.lower() != "user-agent":
+            extra += ["-H", f"{k}: {v}"]
+except Exception:
+    pass
+
+key_cache = {}
+def fetch_key_hex(uri):
+    u = urljoin(base_url, uri)
+    if u not in key_cache:
+        kb = subprocess.check_output(["curl", "-sS", "-L", "--fail", "--retry", "3", "-A", ua] + extra + [u])
+        if len(kb) != 16:
+            raise RuntimeError(f"invalid AES-128 key length {len(kb)}")
+        key_cache[u] = kb.hex()
+    return key_cache[u]
+
+seq_m = re.search(r"#EXT-X-MEDIA-SEQUENCE:(\d+)", doc)
+media_seq = int(seq_m.group(1)) if seq_m else 0
+has_map = bool(re.search(r'#EXT-X-MAP:URI="([^"]+)"', doc))
+cur_key_uri, cur_iv_hex = None, None
+seg_idx = 1 if has_map else 0
+seq_num = media_seq
+decrypted = 0
+map_decrypted = False
+
+for raw in doc.splitlines():
+    line = raw.strip()
+    if not line:
+        continue
+    if line.startswith("#EXT-X-KEY:"):
+        attrs = line[len("#EXT-X-KEY:"):]
+        if "METHOD=NONE" in attrs:
+            cur_key_uri, cur_iv_hex = None, None
+        elif "METHOD=AES-128" in attrs:
+            um = re.search(r'URI="([^"]+)"', attrs)
+            cur_key_uri = um.group(1) if um else None
+            ivm = re.search(r"IV=0x([0-9a-fA-F]+)", attrs)
+            cur_iv_hex = ivm.group(1).zfill(32) if ivm else None
+        continue
+    if line.startswith("#EXT-X-MAP:") and has_map and not map_decrypted:
+        if cur_key_uri:
+            init_path = os.path.join(segdir, "seg_00000000")
+            if os.path.exists(init_path):
+                tmp_path = init_path + ".dec"
+                subprocess.check_call([
+                    "openssl", "enc", "-d", "-aes-128-cbc",
+                    "-K", fetch_key_hex(cur_key_uri), "-iv", cur_iv_hex or f"{media_seq:032x}",
+                    "-in", init_path, "-out", tmp_path,
+                ])
+                os.replace(tmp_path, init_path)
+                decrypted += 1
+        map_decrypted = True
+        continue
+    if line.startswith("#"):
+        continue
+    if cur_key_uri:
+        seg_path = os.path.join(segdir, f"seg_{seg_idx:08d}")
+        if os.path.exists(seg_path):
+            tmp_path = seg_path + ".dec"
+            subprocess.check_call([
+                "openssl", "enc", "-d", "-aes-128-cbc",
+                "-K", fetch_key_hex(cur_key_uri), "-iv", cur_iv_hex or f"{seq_num:032x}",
+                "-in", seg_path, "-out", tmp_path,
+            ])
+            os.replace(tmp_path, seg_path)
+            decrypted += 1
+    seg_idx += 1
+    seq_num += 1
+print(f"[hls] decrypted {decrypted} AES-128 segments", flush=True)
+PYDEC
+    fi
 
     local kind="ts"
     grep -q "EXT-X-MAP" "$track_dir/playlist.m3u8" && kind="fmp4"
     echo "$kind" > "$out_kind_file"
     # Concatenate in order; for TS tracks, strip disguised image prefix before 0x47 sync byte if present
-    python3 - "$track_dir/segs" "$out_file" "$kind" <<'PYC'
+    python3 - "$track_dir/segs" "$out_file" "$kind" <<'PYC' || return 8
 import glob, os, sys
 segdir, out_file, kind = sys.argv[1:4]
 files = sorted(glob.glob(os.path.join(segdir, "seg_*")))
@@ -264,11 +476,16 @@ with open(out_file, "wb") as out:
     for p in files:
         data = open(p, "rb").read()
         if kind == "ts" and data and data[0] != 0x47:
-            limit = min(4096, max(0, len(data) - 376))
-            for off in range(limit):
-                if data[off] == 0x47 and data[off + 188] == 0x47 and data[off + 376] == 0x47:
+            limit = min(65536, max(0, len(data) - 376))
+            pos = 0
+            while pos <= limit:
+                off = data.find(b"\x47", pos, limit + 1)
+                if off < 0:
+                    break
+                if data[off + 188] == 0x47 and data[off + 376] == 0x47:
                     data = data[off:]
                     break
+                pos = off + 1
         out.write(data)
 PYC
     rm -rf "$track_dir/segs"
@@ -278,9 +495,11 @@ PYC
   PLAYLIST_URL=$(curl "${curl_flags[@]}" -w '%{url_effective}' -o "$WORK/master.m3u8" "$URL")
   VIDEO_URL="$PLAYLIST_URL"
   AUDIO_URL=""
+  AUDIO_LANG="und"
+  AUDIO_NAME="Original"
   # if master playlist, pick highest-bandwidth variant + matching EXT-X-MEDIA AUDIO track if present
   if grep -q "EXT-X-STREAM-INF" "$WORK/master.m3u8"; then
-    IFS=$'\t' read -r VIDEO_URL AUDIO_URL < <(python3 - "$WORK/master.m3u8" "$PLAYLIST_URL" <<'PYV'
+    IFS=$'\t' read -r VIDEO_URL AUDIO_URL AUDIO_LANG AUDIO_NAME < <(python3 - "$WORK/master.m3u8" "$PLAYLIST_URL" <<'PYV'
 import sys, re
 from urllib.parse import urljoin
 doc = open(sys.argv[1]).read()
@@ -298,7 +517,7 @@ audio_tracks = []
 for l in lines:
     if l.startswith("#EXT-X-MEDIA:"):
         a = parse_attrs(l)
-        if a.get("TYPE") == "AUDIO" and a.get("URI"):
+        if a.get("TYPE") == "AUDIO":
             audio_tracks.append(a)
 
 best_url, best_bw, best_audio_group = None, -1, ""
@@ -314,18 +533,22 @@ for i, l in enumerate(lines):
         if url and bw > best_bw:
             best_url, best_bw, best_audio_group = url, bw, a.get("AUDIO", "")
 
-chosen_audio = ""
-if audio_tracks:
-    candidates = [a for a in audio_tracks if not best_audio_group or a.get("GROUP-ID") == best_audio_group] or audio_tracks
-    candidates.sort(key=lambda a: (a.get("DEFAULT") == "YES", a.get("AUTOSELECT") == "YES"), reverse=True)
-    chosen_audio = urljoin(base_url, candidates[0]["URI"])
+chosen_audio, alang, aname = "", "und", "Original"
+if best_audio_group and audio_tracks:
+    candidates = [a for a in audio_tracks if a.get("GROUP-ID") == best_audio_group]
+    if candidates:
+        candidates.sort(key=lambda a: (a.get("DEFAULT") == "YES", a.get("AUTOSELECT") == "YES"), reverse=True)
+        if candidates[0].get("URI"):
+            chosen_audio = urljoin(base_url, candidates[0]["URI"])
+            alang = (candidates[0].get("LANGUAGE") or "und").replace("\t", "")
+            aname = (candidates[0].get("NAME") or "Original").replace("\t", "")
 
-print((urljoin(base_url, best_url) if best_url else "") + "\t" + chosen_audio)
+print("\t".join([urljoin(base_url, best_url) if best_url else "", chosen_audio, alang, aname]))
 PYV
 )
     echo "[leech] master playlist, variant: $VIDEO_URL"
     if [[ -n "$AUDIO_URL" ]]; then
-      echo "[leech] separate audio track detected: $AUDIO_URL"
+      echo "[leech] separate audio track detected ($AUDIO_NAME / $AUDIO_LANG): $AUDIO_URL"
     fi
   fi
 
@@ -343,20 +566,24 @@ PYV
     AKIND=$(cat "$WORK/audio_kind")
     VIN="$WORK/video_in.bin"; [[ "$VKIND" == "ts" ]] && { mv "$VIN" "$WORK/video_in.ts"; VIN="$WORK/video_in.ts"; }
     AIN="$WORK/audio_in.bin"; [[ "$AKIND" == "ts" ]] && { mv "$AIN" "$WORK/audio_in.ts"; AIN="$WORK/audio_in.ts"; }
+    ts_flags=()
+    if ! grep -q "EXT-X-DISCONTINUITY" "$WORK/track_v/playlist.m3u8" "$WORK/track_a/playlist.m3u8" 2>/dev/null; then
+      ts_flags=(-copyts -start_at_zero)
+    fi
+    meta_flags=(-disposition:a:0 default -metadata:s:a:0 "language=${AUDIO_LANG:-und}" -metadata:s:a:0 "title=${AUDIO_NAME:-Original}")
     echo "[leech] muxing separate HLS video ($VKIND) + audio ($AKIND) with faststart"
     if [[ "$AKIND" == "ts" ]]; then
-      ffmpeg -hide_banner -loglevel warning -y -i "$VIN" -i "$AIN" -map 0:v:0 -map 1:a:0 -c copy -bsf:a aac_adtstoasc -movflags +faststart "$WORK/video.mp4" || \
-        ffmpeg -hide_banner -loglevel warning -y -i "$VIN" -i "$AIN" -map 0:v:0 -map 1:a:0 -c copy -movflags +faststart "$WORK/video.mp4"
+      ffmpeg -hide_banner -loglevel warning -y "${ts_flags[@]}" -i "$VIN" -i "$AIN" -map 0:v:0 -map 1:a:0 -c copy -bsf:a aac_adtstoasc -movflags +faststart "${meta_flags[@]}" "$WORK/video.mp4" || \
+        ffmpeg -hide_banner -loglevel warning -y -i "$VIN" -i "$AIN" -map 0:v:0 -map 1:a:0 -c copy -movflags +faststart "${meta_flags[@]}" "$WORK/video.mp4"
     else
-      ffmpeg -hide_banner -loglevel warning -y -i "$VIN" -i "$AIN" -map 0:v:0 -map 1:a:0 -c copy -movflags +faststart "$WORK/video.mp4" || \
-        ffmpeg -hide_banner -loglevel warning -y -i "$VIN" -i "$AIN" -map 0:v:0 -map 1:a:0 -c copy -bsf:a aac_adtstoasc -movflags +faststart "$WORK/video.mp4"
+      ffmpeg -hide_banner -loglevel warning -y "${ts_flags[@]}" -i "$VIN" -i "$AIN" -map 0:v:0 -map 1:a:0 -c copy -movflags +faststart "${meta_flags[@]}" "$WORK/video.mp4" || \
+        ffmpeg -hide_banner -loglevel warning -y -i "$VIN" -i "$AIN" -map 0:v:0 -map 1:a:0 -c copy -bsf:a aac_adtstoasc -movflags +faststart "${meta_flags[@]}" "$WORK/video.mp4"
     fi
     rm -f "$VIN" "$AIN"
     echo "[leech] HLS video+audio ready $(du -h "$WORK/video.mp4" | cut -f1)"
   elif [[ "$VKIND" == "fmp4" ]]; then
     echo "[leech] fMP4 HLS: remuxing with faststart for seeking"
-    ffmpeg -hide_banner -loglevel warning -y -i "$WORK/video_in.bin" -map 0:v -map 0:a? -c copy -movflags +faststart "$WORK/video.mp4" || \
-      mv "$WORK/video_in.bin" "$WORK/video.mp4"
+    ffmpeg -hide_banner -loglevel warning -y -i "$WORK/video_in.bin" -map 0:v -map 0:a? -c copy -movflags +faststart "$WORK/video.mp4"
     rm -f "$WORK/video_in.bin"
     echo "[leech] fMP4 HLS: ready $(du -h "$WORK/video.mp4" | cut -f1)"
   else
@@ -365,6 +592,11 @@ PYV
     ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -map 0:v -map 0:a? -c copy -bsf:a aac_adtstoasc -movflags +faststart "$WORK/video.mp4" || \
       ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -map 0:v -map 0:a? -c copy -movflags +faststart "$WORK/video.mp4"
     rm -f "$WORK/combined.ts"
+  fi
+  if [[ ! -s "$WORK/video.mp4" ]] || ! ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$WORK/video.mp4" | grep -q .; then
+    echo "[leech] ERROR: ffprobe found no valid video stream after HLS remux"
+    echo "no valid video stream after HLS remux" > "$GITHUB_WORKSPACE/failure_reason.txt" 2>/dev/null || true
+    exit 11
   fi
 else
   echo "[leech] direct download"
