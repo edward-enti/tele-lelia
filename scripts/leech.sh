@@ -57,6 +57,29 @@ fi
 lower_url="${URL%%\?*}"
 lower_url="${lower_url,,}"
 
+# Warm per-colo Cloudflare Edge cache for /plx/<b64url> Stremio proxy playlists (e.g. film4k) before content-probe
+if [[ "$URL" == *"/plx/"* ]]; then
+  PLX_WARM=$(python3 - "$URL" <<'PYPW' 2>/dev/null || true
+import sys, base64, re
+u = sys.argv[1]
+origin, rest = u.split("/plx/", 1)
+tok = rest.split("?", 1)[0].split("/", 1)[0]
+b64 = tok + "=" * (-len(tok) % 4)
+dec = base64.urlsafe_b64decode(b64).decode("utf-8", "ignore")
+m = re.search(r"/pl/(movie|series)/([^/?#]+)(?:/(\d+)/(\d+))?", dec)
+if m:
+    kind, ident, s, e = m.group(1), m.group(2), m.group(3), m.group(4)
+    if kind == "series" and ":" not in ident and s and e:
+        ident = f"{ident}:{s}:{e}"
+    print(f"{origin}/stream/{kind}/{ident}.json")
+PYPW
+)
+  if [[ -n "$PLX_WARM" ]]; then
+    echo "[leech] Warming /plx/ edge cache on runner colo: $PLX_WARM"
+    curl -sS --max-time 20 -A "$BROWSER_UA" "$PLX_WARM" >/dev/null || true
+  fi
+fi
+
 IS_HLS=0
 if [[ "$lower_url" == *.m3u8 || "$lower_url" == *.m3u ]]; then
   IS_HLS=1
