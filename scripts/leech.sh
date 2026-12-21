@@ -671,13 +671,30 @@ else
     cl_headers+=(-H "${header_args[i+1]}")
   done
   curl "${cl_headers[@]}" "$URL" 2>/dev/null | grep -i '^content-length:' | tail -1 | tr -dc '0-9' > "$WORK/expected_size" || true
-  aria_args=(aria2c -x 16 -s 16 -k 8M --max-tries=5 --retry-wait=3
-    --file-allocation=none --console-log-level=warn --summary-interval=30
-    -d "$WORK" -o raw.bin)
+  aria_conn=16
+  aria_tries=8
+  aria_wait=4
+  if [[ "$URL" == *xem20* || "$URL" == */play/* ]]; then
+    aria_conn=4
+    aria_tries=12
+    aria_wait=5
+    echo "[leech] Proxy/xem20 source detected: using $aria_conn connections with resume"
+  fi
+  aria_hdrs=()
   for ((i=0; i<${#header_args[@]}; i+=2)); do
-    aria_args+=(--header="${header_args[i+1]}")
+    aria_hdrs+=(--header="${header_args[i+1]}")
   done
+  aria_args=(aria2c -c --auto-file-renaming=false -x "$aria_conn" -s "$aria_conn" -k 8M
+    --max-tries="$aria_tries" --retry-wait="$aria_wait"
+    --file-allocation=none --console-log-level=warn --summary-interval=30
+    -d "$WORK" -o raw.bin "${aria_hdrs[@]}")
   "${aria_args[@]}" "$URL" || {
+    echo "[leech] aria2 first pass failed, retrying with 2 connections (resume) after 10s"
+    sleep 10
+    aria2c -c --auto-file-renaming=false -x 2 -s 2 -k 8M --max-tries=10 --retry-wait=8 \
+      --file-allocation=none --console-log-level=warn --summary-interval=30 \
+      -d "$WORK" -o raw.bin "${aria_hdrs[@]}" "$URL"
+  } || {
     echo "[leech] aria2 failed, trying ffmpeg direct"
     ffmpeg -hide_banner -loglevel warning -y -i "$URL" -map 0 -c copy -movflags +faststart "$WORK/video.mp4" || \
       ffmpeg -hide_banner -loglevel warning -y -i "$URL" -map 0 -c copy -c:s mov_text -movflags +faststart "$WORK/video.mp4"
