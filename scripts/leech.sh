@@ -174,7 +174,7 @@ PYS
 
     # Fast 5-point HEAD pre-flight + first-segment content probe (fail in ~3s if upstream is 403/404 or dummy WebP/HTML)
     python3 - "$track_dir/seglist.txt" "$track_dir/probe.bin" "$BROWSER_UA" "$HEADERS_JSON" "$track_label" <<'PYP' || return 8
-import json, os, subprocess, sys
+import json, os, subprocess, sys, time
 
 seglist, probe_bin, ua, headers_json, label = sys.argv[1:6]
 urls = [l.rstrip("\n").split("\t", 1)[1] for l in open(seglist) if l.strip()]
@@ -200,32 +200,42 @@ if len(urls) >= 10:
         print(f"[leech] FATAL: [{label}] pre-flight probe failed ({dead}/{len(sample_idxs)} sampled segments returned 403/404/410) — aborting fast", flush=True)
         sys.exit(1)
 
-r0 = subprocess.run(
-    ["curl", "-sS", "-L", "--fail", "--max-time", "15", "-A", ua] + extra + ["-o", probe_bin, urls[0]],
-    capture_output=True,
-)
-if r0.returncode == 0 and os.path.exists(probe_bin):
+def is_ts(b):
+    for off in range(min(2048, max(0, len(b) - 376))):
+        if b[off] == 0x47 and b[off + 188] == 0x47 and b[off + 376] == 0x47:
+            return True
+    return False
+def is_mp4(b):
+    return any(box in b[:64] for box in (b"ftyp", b"moof", b"styp", b"sidx", b"moov"))
+def is_adts(b):
+    return len(b) >= 4 and b[0] == 0xFF and (b[1] & 0xF0) == 0xF0
+
+for _try in range(4):
+    r0 = subprocess.run(
+        ["curl", "-sS", "-L", "--fail", "--max-time", "15", "-A", ua] + extra + ["-o", probe_bin, urls[0]],
+        capture_output=True,
+    )
+    if r0.returncode != 0 or not os.path.exists(probe_bin):
+        break
     data = open(probe_bin, "rb").read(4096)
     try:
         os.remove(probe_bin)
     except OSError:
         pass
-    def is_ts(b):
-        for off in range(min(2048, max(0, len(b) - 376))):
-            if b[off] == 0x47 and b[off + 188] == 0x47 and b[off + 376] == 0x47:
-                return True
-        return False
-    def is_mp4(b):
-        return any(box in b[:64] for box in (b"ftyp", b"moof", b"styp", b"sidx", b"moov"))
-    def is_adts(b):
-        return len(b) >= 4 and b[0] == 0xFF and (b[1] & 0xF0) == 0xF0
-    if not is_ts(data) and not is_mp4(data) and not is_adts(data):
-        head = data[:32]
-        is_img = (head.startswith(b"RIFF") and b"WEBP" in head) or head.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF8"))
-        is_html = head.lstrip().lower().startswith((b"<!doctype", b"<html", b"<?xml", b"{"))
-        if is_img or is_html or len(data) < 256:
-            print(f"[leech] FATAL: [{label}] upstream returned non-media segment ({len(data)}B, head={head[:16]!r}) — source blocked or expired", flush=True)
-            sys.exit(1)
+    if is_ts(data) or is_mp4(data) or is_adts(data):
+        break
+    head = data[:32]
+    is_img = (head.startswith(b"RIFF") and b"WEBP" in head) or head.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF8"))
+    is_json = head.lstrip().startswith(b"{")
+    is_html = head.lstrip().lower().startswith((b"<!doctype", b"<html", b"<?xml")) or is_json
+    if is_json and len(data) < 512 and _try < 3:
+        print(f"[leech] [{label}] pre-flight hit transient JSON ({len(data)}B, try {_try + 1}/4) — retrying", flush=True)
+        time.sleep(2.0 * (_try + 1))
+        continue
+    if is_img or is_html or len(data) < 256:
+        print(f"[leech] FATAL: [{label}] upstream returned non-media segment ({len(data)}B, head={head[:16]!r}) — source blocked or expired", flush=True)
+        sys.exit(1)
+    break
 PYP
 
     python3 - "$track_dir/seglist.txt" "$track_dir/segs" "$BROWSER_UA" "$HEADERS_JSON" "$track_label" "$pl_url" "$MOVY_WARM" "$track_dir/playlist.m3u8" "$track_dir/pl_url.txt" <<'PYD' || { echo "[leech] [$track_label] segment download failed"; return 8; }
@@ -287,8 +297,21 @@ def run_batch(batch, max_par):
     for idx, url in batch:
         out = os.path.join(segdir, f"seg_{idx}")
         code, ec = results.get(idx, ("000", "1"))
-        if code in ("200", "206") and ec == "0" and os.path.exists(out) and os.path.getsize(out) > 0:
-            continue
+        if code in ("200", "206") and ec == "0" and os.path.exists(out):
+            sz = os.path.getsize(out)
+            if sz > 0:
+                if sz < 512:
+                    with open(out, "rb") as _sf:
+                        _hd = _sf.read(64).lstrip().lower()
+                    if _hd.startswith((b"{", b"<!doctype", b"<html", b"<?xml")):
+                        try:
+                            os.remove(out)
+                        except OSError:
+                            pass
+                        rate_limited = True
+                        failed.append((idx, url, "200-err"))
+                        continue
+                continue
         if os.path.exists(out):
             try:
                 os.remove(out)
@@ -356,7 +379,7 @@ is_strict = ("kkphim" in pl_lc) or ("relay.lfmx.app" in pl_lc)
 max_par_cap = 6 if is_movy else (8 if is_strict else 16)
 concurrency = max_par_cap
 batch_size = 100
-backoffs = [2.5, 6, 15, 30]
+backoffs = [2.5, 6, 12, 20, 30]
 
 total = len(entries)
 done = 0
@@ -380,8 +403,8 @@ for offset in range(0, total, batch_size):
             print(f"[hls:{label}] circuit breaker: {hard_denied} hard 403/404/410 with 0 progress — stopping retries", flush=True)
             break
         if rate_limited:
-            max_par_cap = max(4, min(max_par_cap, concurrency))
-            concurrency = max(4, concurrency // 2)
+            max_par_cap = max(2, min(max_par_cap, concurrency))
+            concurrency = max(2, concurrency // 2)
         if attempt < len(backoffs):
             wait = backoffs[attempt] + random.random() * 1.5
             print(f"[hls:{label}] {len(failed)} segs failed (par={concurrency}), retrying in {wait:.1f}s", flush=True)
