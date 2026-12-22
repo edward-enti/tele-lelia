@@ -6,6 +6,8 @@
 set -euo pipefail
 
 BROWSER_UA="Mozilla/5.0 (X11; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/116.0"
+MAX_DOWNLOAD_SEC="${MAX_DOWNLOAD_SEC:-2700}"
+export MAX_DOWNLOAD_SEC
 
 URL="$1"
 OUTBASE="${2:-video}"
@@ -238,7 +240,7 @@ for _try in range(4):
     break
 PYP
 
-    python3 - "$track_dir/seglist.txt" "$track_dir/segs" "$BROWSER_UA" "$HEADERS_JSON" "$track_label" "$pl_url" "$MOVY_WARM" "$track_dir/playlist.m3u8" "$track_dir/pl_url.txt" <<'PYD' || { echo "[leech] [$track_label] segment download failed"; return 8; }
+    python3 - "$track_dir/seglist.txt" "$track_dir/segs" "$BROWSER_UA" "$HEADERS_JSON" "$track_label" "$pl_url" "$MOVY_WARM" "$track_dir/playlist.m3u8" "$track_dir/pl_url.txt" <<'PYD' || { rc=$?; echo "[leech] [$track_label] segment download failed (rc=$rc)"; return "$rc"; }
 import sys, os, re, subprocess, json, time, random
 from urllib.parse import urljoin
 
@@ -381,14 +383,32 @@ concurrency = max_par_cap
 batch_size = 100
 backoffs = [2.5, 6, 12, 20, 30]
 
+max_dl_sec = int(os.environ.get("MAX_DOWNLOAD_SEC", "2700") or "2700")
+dl_deadline = time.monotonic() + max_dl_sec
+
+def check_deadline():
+    if max_dl_sec > 0 and time.monotonic() > dl_deadline:
+        mins = max(1, max_dl_sec // 60)
+        msg = f"download timeout (>{mins}m) — upstream too slow"
+        print(f"[hls:{label}] FATAL: {msg}", flush=True)
+        ws = os.environ.get("GITHUB_WORKSPACE", "")
+        if ws:
+            try:
+                open(os.path.join(ws, "failure_reason.txt"), "w").write(msg + "\n")
+            except OSError:
+                pass
+        sys.exit(124)
+
 total = len(entries)
 done = 0
 all_failed = {}
 
 for offset in range(0, total, batch_size):
+    check_deadline()
     pending = entries[offset:offset + batch_size]
     last_failed = []
     for attempt in range(len(backoffs) + 1):
+        check_deadline()
         failed, rate_limited, hard_denied = run_batch(pending, concurrency)
         succeeded = len(pending) - len(failed)
         done += succeeded
@@ -423,6 +443,7 @@ for offset in range(0, total, batch_size):
 for rnd in range(1, 3):
     if not all_failed:
         break
+    check_deadline()
     print(f"[hls:{label}] recovery round {rnd}/2 for {len(all_failed)} failed segment(s) — refreshing playlist...", flush=True)
     time.sleep(3 * rnd)
     fresh = refresh_playlist_urls()
@@ -642,7 +663,7 @@ PYV
   fi
 
   download_hls_track "$VIDEO_URL" "$WORK/track_v" "video" "$WORK/video_in.bin" "$WORK/video_kind" || {
-    echo "upstream returned invalid or blocked HLS stream" > "$GITHUB_WORKSPACE/failure_reason.txt" 2>/dev/null || true
+    [[ -s "$GITHUB_WORKSPACE/failure_reason.txt" ]] || echo "upstream returned invalid or blocked HLS stream" > "$GITHUB_WORKSPACE/failure_reason.txt" 2>/dev/null || true
     exit 8
   }
   VKIND=$(cat "$WORK/video_kind")
@@ -711,16 +732,32 @@ else
     --max-tries="$aria_tries" --retry-wait="$aria_wait"
     --file-allocation=none --console-log-level=warn --summary-interval=30
     -d "$WORK" -o raw.bin "${aria_hdrs[@]}")
-  "${aria_args[@]}" "$URL" || {
+  dl_start_epoch=$(date +%s)
+  dl_timeout_fail() {
+    local mins=$(( MAX_DOWNLOAD_SEC / 60 ))
+    (( mins < 1 )) && mins=1
+    echo "[leech] FATAL: download timeout (>${mins}m) — upstream too slow"
+    echo "download timeout (>${mins}m) — upstream too slow" > "$GITHUB_WORKSPACE/failure_reason.txt" 2>/dev/null || true
+    exit 124
+  }
+  run_with_dl_limit() {
+    local left=$(( MAX_DOWNLOAD_SEC - ($(date +%s) - dl_start_epoch) ))
+    if (( left <= 0 )); then dl_timeout_fail; fi
+    local rc=0
+    timeout "$left" "$@" || rc=$?
+    if (( rc == 124 )); then dl_timeout_fail; fi
+    return "$rc"
+  }
+  run_with_dl_limit "${aria_args[@]}" "$URL" || {
     echo "[leech] aria2 first pass failed, retrying with 2 connections (resume) after 10s"
     sleep 10
-    aria2c -c --auto-file-renaming=false -x 2 -s 2 -k 8M --max-tries=10 --retry-wait=8 \
+    run_with_dl_limit aria2c -c --auto-file-renaming=false -x 2 -s 2 -k 8M --max-tries=10 --retry-wait=8 \
       --file-allocation=none --console-log-level=warn --summary-interval=30 \
       -d "$WORK" -o raw.bin "${aria_hdrs[@]}" "$URL"
   } || {
     echo "[leech] aria2 failed, trying ffmpeg direct"
-    ffmpeg -hide_banner -loglevel warning -y -i "$URL" -map 0 -c copy -movflags +faststart "$WORK/video.mp4" || \
-      ffmpeg -hide_banner -loglevel warning -y -i "$URL" -map 0 -c copy -c:s mov_text -movflags +faststart "$WORK/video.mp4"
+    run_with_dl_limit ffmpeg -hide_banner -loglevel warning -y -i "$URL" -map 0 -c copy -movflags +faststart "$WORK/video.mp4" || \
+      run_with_dl_limit ffmpeg -hide_banner -loglevel warning -y -i "$URL" -map 0 -c copy -c:s mov_text -movflags +faststart "$WORK/video.mp4"
   }
   if [[ -f "$WORK/raw.bin" && ! -f "$WORK/video.mp4" && ! -f "$WORK/video.mkv" ]]; then
     fmt=$(ffprobe -v error -show_entries format=format_name -of default=nw=1:nk=1 "$WORK/raw.bin" 2>/dev/null || echo "")
